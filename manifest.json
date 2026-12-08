@@ -1,6 +1,6 @@
 {
-  "version": "2.2.0",
+  "version": "2.2.2",
   "minimumRequired": "1.6.1.0",
   "maximumRequired": "9.99.99",
-  "changelog": "Balise de mesure neutre : clé opaque et attributs data-kvo, plus aucun nom de service dans la page, attributs d'exclusion des extensions de cache posés en dur, repli vers https://fullmetrix.com/assets/js/s.js. L'origine des envois n'est acceptée que si c'est fullmetrix.com ou un sous-domaine du domaine de la boutique ; l'adresse de l'API vient du réglage administrateur ou de fullmetrix.com. Le point cookie keep lit _kvo_v puis fm_vid et repose les deux noms quand les deux sont présents, avec les en-têtes X-Kvo-K et X-Fm-Keeper. Aucun hook désinscrit."
+  "changelog": "La commande exportée porte la devise par défaut de sa boutique, le port hors taxes (commande et transporteur), les drapeaux de l'état courant (payé, expédié, livré, validé) et le coût d'achat de chaque ligne, avec repli sur le prix fournisseur quand le prix d'achat manque. Tout est lu dans l'export tiré par Fullmetrix, rien n'est ajouté pendant la requête d'un client. Aucun hook désinscrit."
 }

@@ -24,6 +24,7 @@ class FullmetrixStreamExporter
     private $relatedTablesCache = [];
     private $sensitiveKeyCache = [];
     private $shopContextCache = [];
+    private $shopCurrencyCache = [];
     private $stockShopCondition;
     private $streaming = false;
     private $streamAborted = false;
@@ -94,6 +95,7 @@ class FullmetrixStreamExporter
         'conversion_rate', 'date_add', 'date_upd',
         'status_name', 'customer_email', 'id_default_group', 'currency_code',
         'customer_newsletter',
+        'status_paid', 'status_shipped', 'status_delivery', 'status_logable',
     ];
 
     private static $customerMappedColumns = [
@@ -912,11 +914,14 @@ class FullmetrixStreamExporter
                    o.module AS payment_method,
                    o.payment AS payment_method_title,
                    osl.name AS status_name,
+                   ost.paid AS status_paid, ost.shipped AS status_shipped,
+                   ost.delivery AS status_delivery, ost.logable AS status_logable,
                    c.email AS customer_email, c.id_default_group, c.newsletter AS customer_newsletter,
                    cur.iso_code AS currency_code
             FROM ' . $this->prefix . 'orders o
             LEFT JOIN ' . $this->prefix . 'order_state_lang osl
                 ON (o.current_state = osl.id_order_state AND osl.id_lang = ' . $this->idLang . ')
+            LEFT JOIN ' . $this->prefix . 'order_state ost ON (o.current_state = ost.id_order_state)
             LEFT JOIN ' . $this->prefix . 'customer c ON (o.id_customer = c.id_customer)
             LEFT JOIN ' . $this->prefix . 'currency cur ON (o.id_currency = cur.id_currency)
             WHERE ' . $where;
@@ -928,8 +933,10 @@ class FullmetrixStreamExporter
         $addressIds = [];
         $references = [];
         $customerIds = [];
+        $conversionRates = [];
         foreach ($rows as $row) {
             $orderIds[] = (int) $row['id_order'];
+            $conversionRates[(int) $row['id_order']] = isset($row['conversion_rate']) ? (float) $row['conversion_rate'] : 1.0;
             $addressIds[] = (int) $row['id_address_invoice'];
             $addressIds[] = (int) $row['id_address_delivery'];
             $references[] = pSQL($row['reference']);
@@ -939,7 +946,7 @@ class FullmetrixStreamExporter
         }
         $orderIdsList = implode(',', $orderIds);
         $addressMap = $this->batchLoadAddresses(array_unique(array_filter($addressIds)));
-        $lineItemsMap = $this->batchLoadOrderLineItems($orderIdsList);
+        $lineItemsMap = $this->batchLoadOrderLineItems($orderIdsList, $conversionRates);
         $carriersMap = $this->batchLoadOrderCarriers($orderIdsList);
         $couponMap = $this->batchLoadOrderCartRules($orderIdsList);
         $paymentMap = $this->batchLoadOrderPayments($references);
@@ -971,10 +978,12 @@ class FullmetrixStreamExporter
                     'number' => (string) ($row['reference'] ?: $oid),
                     'status' => (string) ($row['status_name'] ?: 'unknown'),
                     'currency' => (string) ($row['currency_code'] ?: 'EUR'),
+                    'shop_currency' => $this->getShopCurrency((int) ($row['id_shop'] ?? $this->idShop), (int) ($row['id_shop_group'] ?? 0)),
                     'conversion_rate' => (string) (isset($row['conversion_rate']) ? (float) $row['conversion_rate'] : 1),
                     'total' => (string) round($totalTaxIncl, 2),
                     'discount_total' => (string) round((float) $row['total_discounts_tax_incl'], 2),
                     'shipping_total' => (string) round((float) $row['total_shipping_tax_incl'], 2),
+                    'shipping_total_tax_excl' => isset($row['total_shipping_tax_excl']) ? (string) round((float) $row['total_shipping_tax_excl'], 2) : null,
                     'total_tax' => (string) round($tax, 2),
                     'date_created' => $this->toIso($row['date_add']),
                     'date_modified' => $this->toIso($row['date_upd']),
@@ -992,6 +1001,7 @@ class FullmetrixStreamExporter
                     'tax_lines' => [],
                     'payments' => $paymentMap[$row['reference']] ?? [],
                     'current_state' => (int) $row['current_state'],
+                    'status_flags' => $this->statusFlags($row),
                     'state_seq' => $stateSeqMap[$oid] ?? 0,
                     'customer_newsletter' => (int) ($row['customer_newsletter'] ?? 0),
                     'meta_data' => $this->extraColumnsMetaGroups(array_merge([
@@ -1005,6 +1015,47 @@ class FullmetrixStreamExporter
 
         return $lines;
     }
+
+    private function statusFlags(array $row)
+    {
+        if (!isset($row['status_paid']) || $row['status_paid'] === '') {
+            return null;
+        }
+
+        return [
+            'paid' => (bool) $row['status_paid'],
+            'shipped' => (bool) ($row['status_shipped'] ?? false),
+            'delivered' => (bool) ($row['status_delivery'] ?? false),
+            'validated' => (bool) ($row['status_logable'] ?? false),
+        ];
+    }
+
+    private function getShopCurrency($idShop, $idShopGroup)
+    {
+        $shopId = $idShop > 0 ? (int) $idShop : (int) $this->idShop;
+        if (array_key_exists($shopId, $this->shopCurrencyCache)) {
+            return $this->shopCurrencyCache[$shopId];
+        }
+
+        $iso = null;
+        try {
+            $currencyId = (int) Configuration::get('PS_CURRENCY_DEFAULT', null, $idShopGroup > 0 ? (int) $idShopGroup : null, $shopId);
+            if ($currencyId <= 0) {
+                $currencyId = (int) Configuration::get('PS_CURRENCY_DEFAULT');
+            }
+            if ($currencyId > 0) {
+                $value = $this->db->getValue('SELECT iso_code FROM ' . $this->prefix . 'currency WHERE id_currency = ' . $currencyId);
+                if (is_string($value) && preg_match('/^[A-Za-z]{3}$/', $value) === 1) {
+                    $iso = strtoupper($value);
+                }
+            }
+        } catch (Throwable $e) {
+            $iso = null;
+        }
+
+        return $this->shopCurrencyCache[$shopId] = $iso;
+    }
+
     private function batchLoadAddresses($addressIds)
     {
         if (empty($addressIds)) {
@@ -1058,7 +1109,7 @@ class FullmetrixStreamExporter
         ];
     }
 
-    private function batchLoadOrderLineItems($orderIdsList)
+    private function batchLoadOrderLineItems($orderIdsList, array $conversionRates = [])
     {
         $sql = 'SELECT od.*
             FROM ' . $this->prefix . 'order_detail od
@@ -1088,6 +1139,11 @@ class FullmetrixStreamExporter
                 $total = (float) $row['total_price_tax_incl'];
                 $subtotalTax = max(0, ((float) $row['unit_price_tax_incl'] - (float) $row['unit_price_tax_excl']) * $qty);
                 $totalTax = max(0, (float) $row['total_price_tax_incl'] - (float) $row['total_price_tax_excl']);
+                $wholesale = isset($row['original_wholesale_price']) ? (float) $row['original_wholesale_price'] : 0.0;
+                if ($wholesale <= 0 && isset($row['purchase_supplier_price'])) {
+                    $wholesale = (float) $row['purchase_supplier_price'];
+                }
+                $rate = isset($conversionRates[$oid]) ? $conversionRates[$oid] : 1.0;
 
                 $map[$oid][] = [
                     'id' => (int) $row['id_order_detail'],
@@ -1108,6 +1164,7 @@ class FullmetrixStreamExporter
                     'upc' => (string) ($row['product_upc'] ?? ''),
                     'reduction_percent' => (string) ($row['reduction_percent'] ?? '0'),
                     'reduction_amount' => (string) ($row['reduction_amount_tax_incl'] ?? '0'),
+                    'unit_cost' => $wholesale > 0 && $rate > 0 ? (string) round($wholesale * $rate, 6) : null,
                     'meta_data' => $this->extraColumnsMetaGroups(array_merge(
                         [[$row, self::$lineItemMappedColumns, '']],
                         $customizationMap[(int) ($row['id_customization'] ?? 0)] ?? []
@@ -1171,6 +1228,7 @@ class FullmetrixStreamExporter
                     'id' => (int) $row['id_order_carrier'],
                     'method_title' => (string) ($row['carrier_name'] ?? ''),
                     'total' => (string) round((float) $row['shipping_cost_tax_incl'], 2),
+                    'total_tax_excl' => isset($row['shipping_cost_tax_excl']) ? (string) round((float) $row['shipping_cost_tax_excl'], 2) : null,
                     'tracking_number' => (string) ($row['tracking_number'] ?? ''),
                     'meta_data' => $this->extraColumnsMeta($row, self::$carrierMappedColumns),
                 ];

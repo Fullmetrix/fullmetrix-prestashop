@@ -2,6 +2,20 @@
 
 All notable changes to the Fullmetrix PrestaShop connector are documented here.
 
+## 2.2.2
+
+- Coût d'achat par ligne : quand `original_wholesale_price` vaut 0 ou n'existe pas (PrestaShop 1.6.1.0, commandes passées avant une mise à jour), repli sur `purchase_supplier_price` de `order_detail`, déjà en devise par défaut. Toujours ramené dans la devise de la commande par `conversion_rate`.
+- Taux de change de la commande à 0 ou absent : `unit_cost` vaut `null` au lieu d'un coût laissé en devise par défaut.
+- Aucun appel ajouté pendant la requête d'un client. Aucun hook désinscrit.
+
+## 2.2.1
+
+- La commande exportée porte `shop_currency`, code ISO de la devise par défaut de sa boutique (`PS_CURRENCY_DEFAULT`, lu une fois par boutique et par export).
+- Port hors taxes exposé : `shipping_total_tax_excl` sur la commande (`total_shipping_tax_excl`) et `total_tax_excl` sur chaque transporteur (`shipping_cost_tax_excl`). Les mêmes colonnes restent dans `meta_data`.
+- Drapeaux de l'état courant lus dans `order_state` par la même requête que la commande : `status_flags` (`paid`, `shipped`, `delivered`, `validated`), `null` si l'état est introuvable. Le libellé dans la langue de la boutique reste dans `status`.
+- Coût d'achat par ligne : `unit_cost`, `original_wholesale_price` de `order_detail` ramené dans la devise de la commande (multiplié par `conversion_rate`), `null` s'il vaut 0 ou si la colonne n'existe pas.
+- Aucun appel ajouté pendant la requête d'un client : tout est lu dans l'export, tiré par Fullmetrix. Aucun hook désinscrit.
+
 ## 2.2.0
 
 - Balise de mesure neutre. Le chargeur écrit une balise sans nom de service : clé opaque `data-kvo` (reçue du paquet, validée `^[A-Z2-7]{20}$`, sinon le code de connexion), `data-kvo-p="ps"`, `data-kvo-v` (version du module), `data-kvo-b` (base de la boutique), `data-kvo-s="0"` quand les signaux de session sont coupés, `data-kvo-k` (chemin du point cookie, inchangé) et, seulement si l'origine des envois n'est pas `fullmetrix.com`, `data-kvo-o`. Les attributs d'exclusion des extensions de cache (`data-no-optimize`, `data-no-defer`, `data-no-minify`, `data-cfasync`, `nowprocket`, `data-noptimize`, `data-ao-skip`, `data-pagespeed-no-defer`, `data-wpfc-render`) sont posés en dur ; plus aucun attribut ne vient du paquet (`tagAttributes` est ignoré).
