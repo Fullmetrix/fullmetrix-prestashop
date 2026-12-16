@@ -28,12 +28,17 @@ class FullmetrixStreamExporter
     private $stockShopCondition;
     private $streaming = false;
     private $streamAborted = false;
+    private $pageMode = false;
 
     public const RELATED_TABLES_TTL = 86400;
 
     public const RELATED_TABLES_FORMAT = 2;
 
     public const MAX_CONSECUTIVE_QUERY_FAILURES = 3;
+
+    public const MAX_PAGE_BATCH = 200;
+
+    public const STREAM_MEMORY_LIMIT = '1G';
 
     public const META_VALUE_MAX_LENGTH = 20000;
 
@@ -44,6 +49,15 @@ class FullmetrixStreamExporter
     // The reporting engine cannot address a key longer than this, so a longer
     // one would be paid for in every payload and never usable.
     public const META_KEY_MAX_LENGTH = 80;
+
+    private static $entitySpecs = [
+        'orders' => ['id_order', 'o', 'date_upd', 'orderSelect', 'orderLines'],
+        'refunds' => ['id_order_slip', 'os', 'date_add', 'refundSelect', 'refundLines'],
+        'customers' => ['id_customer', 'c', 'date_upd', 'customerSelect', 'customerLines'],
+        'products' => ['id_product', 'p', 'date_upd', 'productSelect', 'productLines'],
+        'categories' => ['id_category', 'c', 'date_upd', 'categorySelect', 'categoryLines'],
+        'coupons' => ['id_cart_rule', 'cr', 'date_upd', 'couponSelect', 'couponLines'],
+    ];
 
     private static $sensitiveColumns = [
         'passwd', 'secure_key', 'last_passwd_gen',
@@ -175,7 +189,7 @@ class FullmetrixStreamExporter
             return (string) FullmetrixConnector::pluginVersion();
         }
 
-        return '2.1.0';
+        return '2.3.0';
     }
 
     /**
@@ -349,7 +363,7 @@ class FullmetrixStreamExporter
         exit;
     }
 
-    private function recordSyncCompletion(array $counts)
+    public function recordSyncCompletion(array $counts)
     {
         foreach ($counts as $entity => $count) {
             $key = 'FULLMETRIX_SYNC_' . Tools::strtoupper($entity);
@@ -364,7 +378,7 @@ class FullmetrixStreamExporter
     {
         $this->streaming = true;
         @set_time_limit(0);
-        @ini_set('memory_limit', '1G');
+        @ini_set('memory_limit', self::STREAM_MEMORY_LIMIT);
         @ini_set('output_buffering', 'off');
         @ini_set('zlib.output_compression', 'off');
 
@@ -593,7 +607,7 @@ class FullmetrixStreamExporter
             return $this->relatedTablesCache[$fkColumn];
         }
 
-        if (!$this->streaming) {
+        if (!$this->streaming && !$this->pageMode) {
             $cached = $this->readRelatedTablesCache($fkColumn);
             if ($cached !== null) {
                 return $this->relatedTablesCache[$fkColumn] = $cached;
@@ -855,25 +869,40 @@ class FullmetrixStreamExporter
 
     private function streamOrdersFast($syncType, $since, $fromId = 0)
     {
-        return $this->streamRows('orders', 'id_order', 'o', 'date_upd', 'orderSelect', 'orderLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('orders', $syncType, $since, $fromId);
+    }
+
+    private function streamEntityRows($entity, $syncType, $since, $fromId)
+    {
+        $spec = self::$entitySpecs[$entity];
+
+        return $this->streamRows($entity, $spec[0], $spec[1], $spec[2], $spec[3], $spec[4], $syncType, $since, $fromId);
+    }
+
+    private function sinceWhere($alias, $dateColumn, $syncType, $since)
+    {
+        if ($syncType === 'incremental' && $since) {
+            return ' AND ' . $alias . '.' . $dateColumn . ' > \'' . pSQL($since) . '\'';
+        }
+
+        return '';
+    }
+
+    private function rowsSql($select, $alias, $idColumn, $lastId, $sinceWhere, $limit)
+    {
+        return $this->$select($alias . '.' . $idColumn . ' > ' . (int) $lastId . $sinceWhere)
+            . ' ORDER BY ' . $alias . '.' . $idColumn . ' ASC LIMIT ' . $limit;
     }
 
     private function streamRows($entity, $idColumn, $alias, $dateColumn, $select, $format, $syncType, $since, $fromId)
     {
         $count = 0;
         $lastId = (int) $fromId;
-        $sinceWhere = '';
-        if ($syncType === 'incremental' && $since) {
-            $sinceWhere = ' AND ' . $alias . '.' . $dateColumn . ' > \'' . pSQL($since) . '\'';
-        }
+        $sinceWhere = $this->sinceWhere($alias, $dateColumn, $syncType, $since);
 
         $failures = 0;
         while (true) {
-            $rows = $this->safeQuery(
-                $this->$select($alias . '.' . $idColumn . ' > ' . (int) $lastId . $sinceWhere)
-                . ' ORDER BY ' . $alias . '.' . $idColumn . ' ASC LIMIT ' . $this->batchSize,
-                $entity
-            );
+            $rows = $this->safeQuery($this->rowsSql($select, $alias, $idColumn, $lastId, $sinceWhere, $this->batchSize), $entity);
             if ($rows === false) {
                 ++$failures;
                 if ($failures >= self::MAX_CONSECUTIVE_QUERY_FAILURES) {
@@ -906,6 +935,97 @@ class FullmetrixStreamExporter
         ]);
 
         return $count;
+    }
+
+    public function page($entity, $syncType, $since, $fromId, $batch, $maxBytes, $budgetMs)
+    {
+        if (!isset(self::$entitySpecs[$entity])) {
+            throw new InvalidArgumentException('unknown_entity');
+        }
+        list($idColumn, $alias, $dateColumn, $select, $format) = self::$entitySpecs[$entity];
+        $started = microtime(true);
+        $batch = max(1, min(self::MAX_PAGE_BATCH, (int) $batch));
+        $sinceWhere = $this->sinceWhere($alias, $dateColumn, $syncType, $since);
+        $body = '';
+        $count = 0;
+        $cursor = max(0, (int) $fromId);
+        $lastId = $cursor;
+        $more = false;
+        $this->pageMode = true;
+        $this->raiseMemoryLimit();
+        try {
+            $this->getShopContext();
+            while (!$more) {
+                $rows = $this->safeQuery($this->rowsSql($select, $alias, $idColumn, $lastId, $sinceWhere, $batch), $entity);
+                if (!is_array($rows)) {
+                    throw new RuntimeException('query_failed');
+                }
+                if (empty($rows)) {
+                    break;
+                }
+                foreach ($this->groupLines($entity, $idColumn, $rows, $this->$format($rows)) as $group) {
+                    foreach ($group['lines'] as $line) {
+                        $json = $this->encodeLine($line);
+                        if ($json !== null) {
+                            $body .= $json . "\n";
+                            ++$count;
+                        }
+                    }
+                    $cursor = $group['key'];
+                    if (strlen($body) >= $maxBytes || (microtime(true) - $started) * 1000 >= $budgetMs) {
+                        $more = true;
+                        break;
+                    }
+                }
+                if (!$more && count($rows) < $batch) {
+                    break;
+                }
+                $lastId = (int) end($rows)[$idColumn];
+                unset($rows);
+            }
+        } finally {
+            $this->pageMode = false;
+        }
+
+        return ['body' => $body, 'count' => $count, 'more' => $more, 'cursor' => (string) $cursor];
+    }
+
+    private function raiseMemoryLimit()
+    {
+        $current = $this->parseMemoryLimit((string) ini_get('memory_limit'));
+        if ($current > 0 && $current < $this->parseMemoryLimit(self::STREAM_MEMORY_LIMIT)) {
+            @ini_set('memory_limit', self::STREAM_MEMORY_LIMIT);
+        }
+    }
+
+    private function groupLines($entity, $idColumn, array $rows, array $lines)
+    {
+        $groups = [];
+        $index = 0;
+        $total = count($lines);
+        foreach ($rows as $row) {
+            $key = (int) $row[$idColumn];
+            $group = ['key' => $key, 'lines' => []];
+            while ($index < $total && $this->lineKey($entity, $lines[$index]) === $key) {
+                $group['lines'][] = $lines[$index];
+                ++$index;
+            }
+            $groups[] = $group;
+        }
+        if ($index !== $total) {
+            throw new UnexpectedValueException('line_outside_group');
+        }
+
+        return $groups;
+    }
+
+    private function lineKey($entity, $line)
+    {
+        if (!is_array($line) || !isset($line['_cursor']) || !is_numeric($line['_cursor'])) {
+            return -1;
+        }
+
+        return $entity === 'products' ? (int) $line['_cursor'] + 1 : (int) $line['_cursor'];
     }
 
     private function orderSelect($where)
@@ -1318,7 +1438,7 @@ class FullmetrixStreamExporter
 
     private function streamRefundsFast($syncType = 'full', $since = null, $fromId = 0)
     {
-        return $this->streamRows('refunds', 'id_order_slip', 'os', 'date_add', 'refundSelect', 'refundLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('refunds', $syncType, $since, $fromId);
     }
 
     private function refundSelect($where)
@@ -1393,7 +1513,7 @@ class FullmetrixStreamExporter
 
     private function streamCustomersFast($syncType = 'full', $since = null, $fromId = 0)
     {
-        return $this->streamRows('customers', 'id_customer', 'c', 'date_upd', 'customerSelect', 'customerLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('customers', $syncType, $since, $fromId);
     }
 
     private function customerSelect($where)
@@ -1529,7 +1649,7 @@ class FullmetrixStreamExporter
 
     private function streamProductsFast($syncType = 'full', $since = null, $fromId = 0)
     {
-        return $this->streamRows('products', 'id_product', 'p', 'date_upd', 'productSelect', 'productLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('products', $syncType, $since, $fromId);
     }
 
     private function productSelect($where)
@@ -2036,7 +2156,7 @@ class FullmetrixStreamExporter
 
     private function streamCategoriesFast($syncType = 'full', $since = null, $fromId = 0)
     {
-        return $this->streamRows('categories', 'id_category', 'c', 'date_upd', 'categorySelect', 'categoryLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('categories', $syncType, $since, $fromId);
     }
 
     private function categorySelect($where)
@@ -2092,7 +2212,7 @@ class FullmetrixStreamExporter
     }
     private function streamCouponsFast($syncType = 'full', $since = null, $fromId = 0)
     {
-        return $this->streamRows('coupons', 'id_cart_rule', 'cr', 'date_upd', 'couponSelect', 'couponLines', $syncType, $since, $fromId);
+        return $this->streamEntityRows('coupons', $syncType, $since, $fromId);
     }
 
     private function couponSelect($where)
@@ -2354,6 +2474,9 @@ class FullmetrixStreamExporter
 
     private function safeQuery($sql, $context = '', $retries = 2)
     {
+        if ($this->pageMode) {
+            $retries = 0;
+        }
         for ($attempt = 0; $attempt <= $retries; ++$attempt) {
             try {
                 $rows = $this->db->executeS($sql);
@@ -2415,16 +2538,23 @@ class FullmetrixStreamExporter
         throw new RuntimeException('SQL error' . ($context ? ' [' . $context . ']' : '') . ': ' . $message, (int) $code);
     }
 
-    private function sendLine($data)
+    private function encodeLine($data)
     {
         $json = json_encode($data, JSON_UNESCAPED_UNICODE);
-
-        // Any badly encoded byte coming from the shop database would otherwise
-        // turn the whole line into an empty one, silently losing the entity.
         if ($json === false && defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
             $json = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         }
-        if ($json === false) {
+
+        return $json === false ? null : $json;
+    }
+
+    private function sendLine($data)
+    {
+        if ($this->pageMode) {
+            return;
+        }
+        $json = $this->encodeLine($data);
+        if ($json === null) {
             return;
         }
 

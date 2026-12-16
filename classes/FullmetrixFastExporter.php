@@ -622,6 +622,51 @@ class FullmetrixFastExporter
         }
     }
 
+    public static function countsPayload()
+    {
+        $db = Db::getInstance();
+        $prefix = _DB_PREFIX_;
+
+        $orders = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}orders` WHERE `id_order` > 0");
+        $customers = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}customer` WHERE `deleted` = 0 AND `id_customer` > 0");
+        $products = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}product` WHERE `id_product` > 0");
+        $categories = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}category` WHERE `id_category` > 0");
+        $coupons = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}cart_rule` WHERE `id_cart_rule` > 0");
+        $carts = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}cart` WHERE `id_cart` > 0");
+        $refunds = (int) $db->getValue("SELECT COUNT(*) FROM `{$prefix}order_slip` WHERE `id_order_slip` > 0");
+
+        return [
+            'success' => true,
+            'counts' => [
+                'orders' => $orders,
+                'customers' => $customers,
+                'products' => $products,
+                'categories' => $categories,
+                'coupons' => $coupons,
+                'carts' => $carts,
+                'refunds' => $refunds,
+            ],
+        ];
+    }
+
+    public function updatedPayload($type, $days, $hours, $limit, $offset)
+    {
+        $days = max(1, (int) $days);
+        $hours = max(0, (int) $hours);
+        $limit = min(500000, max(1, (int) $limit));
+        $offset = max(0, (int) $offset);
+        $items = $this->getUpdatedIds($type, $days, $hours, $limit, $offset);
+
+        return [
+            'success' => true,
+            'type' => $type,
+            'from_days' => $days,
+            'from_hours' => $hours,
+            'count' => count($items),
+            'items' => $items,
+        ];
+    }
+
     public function getUpdatedIds($type, $days = 30, $hours = 0, $limit = 200000, $offset = 0)
     {
         $time = strtotime('-' . $days . ' days');

@@ -16,6 +16,7 @@ require_once dirname(__FILE__) . '/FullmetrixChanges.php';
 require_once dirname(__FILE__) . '/FullmetrixHealth.php';
 require_once dirname(__FILE__) . '/FullmetrixInstallation.php';
 require_once dirname(__FILE__) . '/FullmetrixTrackerBundle.php';
+require_once dirname(__FILE__) . '/FullmetrixCollect.php';
 
 class FullmetrixRelay
 {
@@ -63,6 +64,11 @@ class FullmetrixRelay
         self::$lockName = self::lockName();
 
         return true;
+    }
+
+    public static function holdsLock()
+    {
+        return self::$lockName !== null;
     }
 
     public static function releaseLock()
@@ -125,6 +131,7 @@ class FullmetrixRelay
 
     public static function guardedRun($src, $nonce)
     {
+        $startedAt = microtime(true);
         FullmetrixFormatContext::lockCookie();
         if (!self::isActive() || !FullmetrixChanges::flagEnabled('relay')) {
             return 'inactive';
@@ -138,6 +145,7 @@ class FullmetrixRelay
         }
         try {
             if (!self::admit($nonce)) {
+                self::collectAfter($src, $startedAt, $nonce);
                 self::releaseLock();
 
                 return 'throttled';
@@ -149,9 +157,21 @@ class FullmetrixRelay
             $status = 'error';
         }
         FullmetrixTrackerBundle::refreshQuietly();
+        self::collectAfter($src, $startedAt, $nonce);
         self::releaseLock();
 
         return $status;
+    }
+
+    private static function collectAfter($src, $startedAt, $nonce)
+    {
+        try {
+            FullmetrixCollect::afterRelay($src, $startedAt, $nonce);
+        } catch (Exception $e) {
+            return;
+        } catch (Throwable $e) {
+            return;
+        }
     }
 
     public static function run($src, $nonce)
@@ -365,7 +385,7 @@ class FullmetrixRelay
     public static function post($secret, $code, $path, $body, $connectMs, $totalMs)
     {
         $result = ['status' => 0, 'json' => null];
-        if (!function_exists('curl_init') || strlen($body) > self::MAX_PUSH_BYTES) {
+        if (strlen($body) > self::MAX_PUSH_BYTES) {
             return $result;
         }
         $signed = FullmetrixSignature::requestHeaders($secret, $code, 'POST', '', $body);
@@ -373,8 +393,50 @@ class FullmetrixRelay
             'Content-Type: application/json',
             'X-Fullmetrix-Plugin-Version: ' . FullmetrixHealth::moduleVersion(),
         ], $signed['headers']);
+        $response = self::exchange(self::apiBase() . $path, $headers, $body, $connectMs, $totalMs);
+        if ($response['body'] === null) {
+            return $result;
+        }
+        $status = $response['status'];
+        if ($status !== 200 && $status !== 204) {
+            $result['status'] = $status;
+
+            return $result;
+        }
+        if (!self::verifiedResponse($secret, $signed['nonce'], $response)) {
+            $result['status'] = -1;
+
+            return $result;
+        }
+        $result['status'] = $status;
+        if ($status === 200) {
+            $decoded = json_decode($response['body'], true);
+            $result['json'] = is_array($decoded) ? $decoded : null;
+            if ($result['json'] === null) {
+                $result['status'] = -1;
+            }
+        }
+
+        return $result;
+    }
+
+    public static function verifiedResponse($secret, $nonce, array $response)
+    {
+        $headers = $response['headers'];
+        $timestamp = isset($headers['x-fullmetrix-timestamp']) ? $headers['x-fullmetrix-timestamp'] : null;
+        $signature = isset($headers['x-fullmetrix-body-signature']) ? $headers['x-fullmetrix-body-signature'] : null;
+
+        return FullmetrixSignature::verifyResponse($secret, $nonce, $timestamp, $signature, (string) $response['body']);
+    }
+
+    public static function exchange($url, array $headers, $body, $connectMs, $totalMs)
+    {
+        $result = ['status' => 0, 'headers' => [], 'body' => null];
+        if (!function_exists('curl_init')) {
+            return $result;
+        }
         $responseHeaders = [];
-        $ch = curl_init(self::apiBase() . $path);
+        $ch = curl_init($url);
         if (!$ch) {
             return $result;
         }
@@ -405,27 +467,7 @@ class FullmetrixRelay
         if (!is_string($response)) {
             return $result;
         }
-        if ($status !== 200 && $status !== 204) {
-            $result['status'] = $status;
 
-            return $result;
-        }
-        $timestamp = isset($responseHeaders['x-fullmetrix-timestamp']) ? $responseHeaders['x-fullmetrix-timestamp'] : null;
-        $signature = isset($responseHeaders['x-fullmetrix-body-signature']) ? $responseHeaders['x-fullmetrix-body-signature'] : null;
-        if (!FullmetrixSignature::verifyResponse($secret, $signed['nonce'], $timestamp, $signature, $response)) {
-            $result['status'] = -1;
-
-            return $result;
-        }
-        $result['status'] = $status;
-        if ($status === 200) {
-            $decoded = json_decode($response, true);
-            $result['json'] = is_array($decoded) ? $decoded : null;
-            if ($result['json'] === null) {
-                $result['status'] = -1;
-            }
-        }
-
-        return $result;
+        return ['status' => $status, 'headers' => $responseHeaders, 'body' => $response];
     }
 }

@@ -14,6 +14,7 @@ class FullmetrixFormatContext
 {
     private static $currentShop;
     private static $context;
+    private static $fields = ['shop', 'language', 'currency', 'country', 'customer', 'cart', 'link'];
 
     public static function bind($context)
     {
@@ -78,5 +79,41 @@ class FullmetrixFormatContext
     public static function currentShop()
     {
         return self::$currentShop;
+    }
+
+    public static function snapshot()
+    {
+        $context = self::context();
+        $fields = [];
+        foreach (self::$fields as $field) {
+            $fields[$field] = property_exists($context, $field) || isset($context->$field) ? [$context->$field] : null;
+        }
+
+        return [
+            'fields' => $fields,
+            'current_shop' => self::$currentShop,
+            'shop_context' => Shop::getContext(),
+            'shop_id' => Shop::getContextShopID(),
+            'shop_group_id' => Shop::getContextShopGroupID(),
+        ];
+    }
+
+    public static function restore(array $snapshot)
+    {
+        $context = self::context();
+        foreach ($snapshot['fields'] as $field => $value) {
+            if ($value !== null) {
+                $context->$field = $value[0];
+            }
+        }
+        self::$currentShop = $snapshot['current_shop'];
+        $type = $snapshot['shop_context'];
+        if ($type === Shop::CONTEXT_SHOP && (int) $snapshot['shop_id'] > 0) {
+            Shop::setContext(Shop::CONTEXT_SHOP, (int) $snapshot['shop_id']);
+        } elseif ($type === Shop::CONTEXT_GROUP && (int) $snapshot['shop_group_id'] > 0) {
+            Shop::setContext(Shop::CONTEXT_GROUP, (int) $snapshot['shop_group_id']);
+        } elseif ($type === Shop::CONTEXT_ALL) {
+            Shop::setContext(Shop::CONTEXT_ALL);
+        }
     }
 }

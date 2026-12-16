@@ -12,7 +12,7 @@ if (!defined('_PS_VERSION_')) {
 
 class FullmetrixConnector extends Module
 {
-    private static $pluginVersion = '2.2.2';
+    private static $pluginVersion = '2.3.0';
     private static $pluginChannel = 'community';
     private static $apiBase = 'https://fullmetrix.com/api/plugin';
     private static $guardFailed = false;
@@ -21,7 +21,7 @@ class FullmetrixConnector extends Module
     {
         $this->name = 'fullmetrixconnector';
         $this->tab = 'analytics_stats';
-        $this->version = '2.2.2';
+        $this->version = '2.3.0';
         $this->author = 'Fullmetrix';
         $this->module_key = '9cc46e05bb451f6ed601277b8096d019';
         $this->need_instance = 0;
@@ -760,6 +760,16 @@ class FullmetrixConnector extends Module
             }
             Configuration::updateValue(FullmetrixJournal::key('registered'), true);
             Configuration::updateValue(FullmetrixJournal::key('webhooks_enabled'), true);
+            try {
+                if (is_file(__DIR__ . '/classes/FullmetrixCollect.php')) {
+                    require_once __DIR__ . '/classes/FullmetrixCollect.php';
+                    FullmetrixCollect::connected($this->adminShopUrl(), (int) $this->context->shop->id);
+                }
+            } catch (Exception $e) {
+                $this->recordUpgradeError('collect_connected', $e->getMessage());
+            } catch (Throwable $e) {
+                $this->recordUpgradeError('collect_connected', $e->getMessage());
+            }
 
             return true;
         } catch (Exception $e) {

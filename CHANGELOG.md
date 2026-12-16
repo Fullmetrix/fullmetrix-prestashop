@@ -2,6 +2,15 @@
 
 All notable changes to the Fullmetrix PrestaShop connector are documented here.
 
+## 2.3.0
+
+- Collecte par la boutique, même protocole que WooCommerce 1.14.0, Magento 1.9.0 et Sylius 1.9.0. Quand Cloudflare bloque les appels de Fullmetrix, la boutique réclame ce qu'il faut exporter (`/collect/claim`), exécute la demande avec ses exportateurs et dépose une page (`/collect/push`), jusqu'à ce que Fullmetrix n'ait plus rien à demander. Signature v2 sur la requête (query comprise), réponse vérifiée avec le nonce envoyé, aucune redirection suivie, ni `Expect` ni `Content-Encoding`, page compressée en gzip quand `gzencode` existe.
+- Liste fermée : `counts` (même JSON que `type=counts`), `updated` (même JSON que `type=updated`) et `stream/<entité>` pour les commandes, remboursements, clients, produits, catégories et codes promo (mêmes lignes que `stream_entity`). Toute autre demande répond 400 `unknown_op`, aucune commande n'est exécutée.
+- Déclenchement : à la fin d'un passage du relais (cron `cli/relay.php`, tirage de la vitrine ou du back-office), sous le même verrou, avec le temps qui reste (12 s au plus en web, 45 s en CLI) et seulement si un passage est dû. Verrou MySQL propre à la collecte, échéance tirée de `poll_after_s` (30 s à 1 h), pause de 5 min après trois passages ratés, page renvoyée une fois après 2 s sur 429, 5xx ou coupure réseau. Claim dû tout de suite après une connexion ou une mise à jour du module. Interrupteur à distance par le drapeau `collect`.
+- Moteur d'export séparé de sa sortie HTTP. Une page s'arrête après un groupe complet dès que la taille ou le temps sont atteints : le produit et toutes ses déclinaisons forment un groupe, le curseur est le dernier produit entièrement émis. Lot SQL plafonné à 200, jamais de pause, une erreur SQL répond 500 sans jamais déclarer la page complète. Le flux public garde exactement la même sortie.
+- Contexte de la route publique pendant l'exécution (boutique, langue, devise, pays, adresse et protocole du site), restauré à la fin.
+- Aucun hook ajouté ni désinscrit, rien pendant la requête d'un client.
+
 ## 2.2.2
 
 - Coût d'achat par ligne : quand `original_wholesale_price` vaut 0 ou n'existe pas (PrestaShop 1.6.1.0, commandes passées avant une mise à jour), repli sur `purchase_supplier_price` de `order_detail`, déjà en devise par défaut. Toujours ramené dans la devise de la commande par `conversion_rate`.
